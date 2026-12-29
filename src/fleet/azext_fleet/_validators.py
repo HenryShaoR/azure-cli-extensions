@@ -116,9 +116,9 @@ def validate_update_strategy_id(namespace):
 
 def validate_labels(val):
     result = {}
-    for item in val.split():
+    for item in val.split(','):
         if '=' not in item:
             raise ValueError("Expected key=value format")
-        k, v = item.split('=', 1)
+        k, v = item.strip().split('=', 1)
         result[k] = v
     return result

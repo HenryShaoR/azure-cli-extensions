@@ -211,3 +211,9 @@ Release History
 ++++++
 * Use trusted executable lookup for ``kubelogin`` during Fleet credential conversion.
 * Require Azure CLI 2.93.0 or later.
+
+1.14.0
+++++++
+* ``az fleet namespace create`` and ``az fleet namespace update``: Add ``--member-selector`` to place a namespace on every member cluster with the given labels.
+* ``az fleet namespace create``: Fail early if the fleet has no hub cluster.
+* ``az fleet namespace update``: Fail early if the update would change the placement type.

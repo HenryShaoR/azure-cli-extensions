@@ -12,7 +12,7 @@ from knack.log import get_logger
 from knack.util import CLIError
 
 from azure.cli.core.commands.client_factory import get_subscription_id
-from azure.cli.core.azclierror import InvalidArgumentValueError
+from azure.cli.core.azclierror import InvalidArgumentValueError, ValidationError
 from azure.cli.core.util import get_safe_executable_path, sdk_no_wait, get_file_json, shell_safe_json_parse
 from azure.cli.core import get_default_cli
 from azure.mgmt.core.tools import parse_resource_id
@@ -37,6 +37,8 @@ from azext_fleet.vendored_sdks.v2026_11_02_preview.models import (
     PropagationPolicyPatch,
     PlacementProfile,
     PlacementProfilePatch,
+    PlacementV1Affinity,
+    PlacementV1AffinityPatch,
     PlacementV1ClusterResourcePlacementSpec,
     PlacementV1ClusterResourcePlacementSpecPatch,
     PlacementV1ClusterUpdateStrategyReference,
@@ -983,10 +985,23 @@ def _build_network_policy(cmd, ingress_policy, egress_policy):
     return network_policy_model(**network_policies)
 
 
+def _build_member_affinity(member_selector, patch=False):
+    """Select every member cluster that has all of the labels in member_selector."""
+    affinity_model = PlacementV1AffinityPatch if patch else PlacementV1Affinity
+    return affinity_model.from_dict({
+        "clusterAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+                "clusterSelectorTerms": [{"labelSelector": {"matchLabels": member_selector}}]
+            }
+        }
+    })
+
+
 def _build_propagation_policy(member_cluster_names,
                               rollout_update_strategy=None,
                               default_rollout_type=None,
-                              patch=False):
+                              patch=False,
+                              member_selector=None):
     rollout_strategy_obj = None
     if rollout_update_strategy:
         rollout_strategy_obj = PlacementV1RolloutStrategy(
@@ -998,15 +1013,20 @@ def _build_propagation_policy(member_cluster_names,
             type=default_rollout_type
         )
 
-    if not (member_cluster_names or rollout_update_strategy):
+    if not (member_cluster_names or member_selector or rollout_update_strategy):
         return None
 
     placement_policy = None
+    placement_policy_model = PlacementV1PlacementPolicyPatch if patch else PlacementV1PlacementPolicy
     if member_cluster_names:
-        placement_policy_model = PlacementV1PlacementPolicyPatch if patch else PlacementV1PlacementPolicy
         placement_policy = placement_policy_model(
             placement_type=PlacementType.pick_fixed,
             cluster_names=member_cluster_names
+        )
+    elif member_selector:
+        placement_policy = placement_policy_model(
+            placement_type=PlacementType.pick_all,
+            affinity=_build_member_affinity(member_selector, patch)
         )
     placement_spec_model = (
         PlacementV1ClusterResourcePlacementSpecPatch if patch else PlacementV1ClusterResourcePlacementSpec
@@ -1043,6 +1063,7 @@ def create_managed_namespace(cmd,
                              delete_policy=None,
                              adoption_policy=None,
                              member_cluster_names=None,
+                             member_selector=None,
                              rollout_update_strategy=None,
                              no_wait=False):
 
@@ -1066,6 +1087,10 @@ def create_managed_namespace(cmd,
 
     fleet_client = cf_fleets(cmd.cli_ctx)
     fleet = fleet_client.get(resource_group_name, fleet_name)
+    if fleet.hub_profile is None:
+        raise ValidationError(
+            f"Fleet '{fleet_name}' has no hub cluster, which managed namespaces need. Add one with "
+            f"`az fleet update -g {resource_group_name} -n {fleet_name} --enable-hub`.")
 
     managed_namespace_props = managed_namespace_properties_model(
         labels=labels,
@@ -1076,10 +1101,12 @@ def create_managed_namespace(cmd,
 
     propagation_policy = _build_propagation_policy(
         member_cluster_names, rollout_update_strategy,
-        default_rollout_type=RolloutStrategyType.ROLLING_UPDATE.value
+        default_rollout_type=RolloutStrategyType.ROLLING_UPDATE.value,
+        member_selector=member_selector
     )
-    if not member_cluster_names:
-        logger.warning("--member-cluster-names was empty; namespace will not be placed on any member clusters")
+    if not (member_cluster_names or member_selector):
+        logger.warning("--member-cluster-names and --member-selector were empty; "
+                       "namespace will not be placed on any member clusters")
 
     fleet_managed_namespace_props = fleet_managed_namespace_properties_model(
         managed_namespace_properties=managed_namespace_props,
@@ -1105,6 +1132,16 @@ def create_managed_namespace(cmd,
     )
 
 
+def _check_placement_type(managed_namespace, placement_type):
+    """Reject a change of the placement type, which is immutable on the hub cluster."""
+    placement = managed_namespace.properties.propagation_policy.placement_profile.default_cluster_resource_placement
+    current_type = placement.policy.placement_type if placement.policy else None
+    if current_type and current_type != placement_type:
+        raise InvalidArgumentValueError(
+            f"Namespace '{managed_namespace.name}' has placement type {current_type}, which can't be changed. "
+            "Use --member-cluster-names for PickFixed, or --member-selector for PickAll.")
+
+
 def update_managed_namespace(cmd,
                              client,
                              resource_group_name,
@@ -1122,6 +1159,7 @@ def update_managed_namespace(cmd,
                              delete_policy=None,
                              adoption_policy=None,
                              member_cluster_names=None,
+                             member_selector=None,
                              rollout_update_strategy=None,
                              no_wait=False):
     fleet_managed_namespace_patch_model = cmd.get_models(
@@ -1135,6 +1173,10 @@ def update_managed_namespace(cmd,
         resource_type=CUSTOM_MGMT_FLEET,
         operation_group="fleet_managed_namespaces"
     )
+
+    if member_cluster_names or member_selector:
+        placement_type = PlacementType.pick_fixed if member_cluster_names else PlacementType.pick_all
+        _check_placement_type(client.get(resource_group_name, fleet_name, managed_namespace_name), placement_type)
 
     default_resource_quota = _build_resource_quota(cmd, cpu_requests, cpu_limits, memory_requests, memory_limits)
     default_network_policy = _build_network_policy(cmd, ingress_policy, egress_policy)
@@ -1157,7 +1199,8 @@ def update_managed_namespace(cmd,
         managed_namespace_properties=managed_namespace_props,
         adoption_policy=adoption_policy,
         delete_policy=delete_policy,
-        propagation_policy=_build_propagation_policy(member_cluster_names, rollout_update_strategy, patch=True)
+        propagation_policy=_build_propagation_policy(
+            member_cluster_names, rollout_update_strategy, patch=True, member_selector=member_selector)
     )
 
     patch = fleet_managed_namespace_patch_model(
